@@ -19,11 +19,24 @@ public class CurrencyPayEvent extends Event {
         this.amount = amount;
     }
 
-    public UUID getSenderId() { return senderId; }
-    public UUID getTargetId() { return targetId; }
-    public long getAmount() { return amount; }
+    public UUID getSenderId() {
+        return senderId;
+    }
+
+    public UUID getTargetId() {
+        return targetId;
+    }
+
+    public long getAmount() {
+        return amount;
+    }
 
     @Override
-    public HandlerList getHandlers() { return HANDLERS; }
-    public static HandlerList getHandlerList() { return HANDLERS; }
+    public HandlerList getHandlers() {
+        return HANDLERS;
+    }
+
+    public static HandlerList getHandlerList() {
+        return HANDLERS;
+    }
 }

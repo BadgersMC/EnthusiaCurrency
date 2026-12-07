@@ -15,9 +15,16 @@ public class CurrencyPaySelfAttemptEvent extends Event {
         this.playerId = playerId;
     }
 
-    public UUID getPlayerId() { return playerId; }
+    public UUID getPlayerId() {
+        return playerId;
+    }
 
     @Override
-    public HandlerList getHandlers() { return HANDLERS; }
-    public static HandlerList getHandlerList() { return HANDLERS; }
+    public HandlerList getHandlers() {
+        return HANDLERS;
+    }
+
+    public static HandlerList getHandlerList() {
+        return HANDLERS;
+    }
 }

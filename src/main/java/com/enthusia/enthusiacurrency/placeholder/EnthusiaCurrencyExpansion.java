@@ -1,12 +1,13 @@
 package com.enthusia.enthusiacurrency.placeholder;
 
 import com.enthusia.enthusiacurrency.EnthusiaCurrencyPlugin;
-import com.enthusia.enthusiacurrency.storage.BalanceStorage;
-import com.enthusia.enthusiacurrency.util.CurrencyManager;
-import com.enthusia.enthusiacurrency.util.CurrencyUtils;
+import com.enthusia.enthusiacurrency.service.CurrencyService;
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import org.bukkit.entity.Player;
 
+import java.util.Locale;
+
+@SuppressWarnings({"PMD.NPathComplexity", "PMD.AvoidLiteralsInIfCondition"})
 public class EnthusiaCurrencyExpansion extends PlaceholderExpansion {
 
     private final EnthusiaCurrencyPlugin plugin;
@@ -37,19 +38,42 @@ public class EnthusiaCurrencyExpansion extends PlaceholderExpansion {
 
     @Override
     public String onPlaceholderRequest(Player player, String params) {
-        if (player == null) return "";
+        if (params == null || params.isBlank()) {
+            return null;
+        }
 
-        BalanceStorage storage = plugin.getBalanceStorage();
-        CurrencyManager currency = plugin.getCurrencyManager();
+        String lower = params.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("top_")) {
+            LeaderboardPlaceholderCache cache = plugin.getLeaderboardPlaceholderCache();
+            if (cache == null) {
+                return "";
+            }
 
-        long bank = storage.getBalance(player.getUniqueId());
-        int items = CurrencyUtils.countCurrencyInPlayer(currency, player);
-        long total = bank + items;
+            String[] parts = lower.split("_");
+            if (parts.length != 4) {
+                return "";
+            }
 
-        return switch (params.toLowerCase()) {
-            case "balance" -> String.valueOf(total);
-            case "bank" -> String.valueOf(bank);
-            case "items" -> String.valueOf(items);
+            int rank;
+            try {
+                rank = Integer.parseInt(parts[2]);
+            } catch (NumberFormatException ex) {
+                return "";
+            }
+
+            return cache.resolve(parts[1], rank, parts[3]);
+        }
+
+        if (player == null) {
+            return "";
+        }
+
+        plugin.getDebugMetrics().placeholderCachedReturn();
+        CurrencyService.BalanceView balanceView = plugin.getCurrencyService().getCachedBalanceView(player);
+        return switch (lower) {
+            case "balance" -> String.valueOf(balanceView.total());
+            case "bank" -> String.valueOf(balanceView.bank());
+            case "items" -> String.valueOf(balanceView.items());
             case "top3" -> plugin.isInBaltopTop(player.getUniqueId(), 3) ? "true" : "false";
             default -> null;
         };

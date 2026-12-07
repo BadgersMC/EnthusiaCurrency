@@ -19,11 +19,24 @@ public class CurrencyDepositEvent extends Event {
         this.newBalance = newBalance;
     }
 
-    public UUID getPlayerId() { return playerId; }
-    public long getAmount() { return amount; }
-    public long getNewBalance() { return newBalance; }
+    public UUID getPlayerId() {
+        return playerId;
+    }
+
+    public long getAmount() {
+        return amount;
+    }
+
+    public long getNewBalance() {
+        return newBalance;
+    }
 
     @Override
-    public HandlerList getHandlers() { return HANDLERS; }
-    public static HandlerList getHandlerList() { return HANDLERS; }
+    public HandlerList getHandlers() {
+        return HANDLERS;
+    }
+
+    public static HandlerList getHandlerList() {
+        return HANDLERS;
+    }
 }

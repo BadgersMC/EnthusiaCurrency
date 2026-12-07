@@ -13,9 +13,9 @@ public class BaltopTopEnterEvent extends Event {
 
     private final UUID playerId;
     private final int rank;
-    private final double balance;
+    private final long balance;
 
-    public BaltopTopEnterEvent(UUID playerId, int rank, double balance) {
+    public BaltopTopEnterEvent(UUID playerId, int rank, long balance) {
         this.playerId = playerId;
         this.rank = rank;
         this.balance = balance;
@@ -33,7 +33,7 @@ public class BaltopTopEnterEvent extends Event {
         return rank;
     }
 
-    public double getBalance() {
+    public long getBalance() {
         return balance;
     }
 

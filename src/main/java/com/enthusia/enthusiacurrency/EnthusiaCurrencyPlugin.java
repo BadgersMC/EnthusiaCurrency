@@ -1,92 +1,250 @@
 package com.enthusia.enthusiacurrency;
 
 import com.enthusia.enthusiacurrency.command.*;
+import com.enthusia.enthusiacurrency.api.moderation.CurrencyModerationApi;
+import com.enthusia.enthusiacurrency.moderation.CurrencyModerationService;
+import com.enthusia.enthusiacurrency.moderation.CurrencyMovementLockListener;
+import com.enthusia.enthusiacurrency.moderation.MovementLockRegistry;
+import com.enthusia.enthusiacurrency.analytics.CurrencyAnalyticsStorage;
 import com.enthusia.enthusiacurrency.baltop.BaltopTracker;
+import com.enthusia.enthusiacurrency.config.ConfigMigrator;
+import com.enthusia.enthusiacurrency.debug.DebugMetrics;
 import com.enthusia.enthusiacurrency.economy.TokenEconomy;
+import com.enthusia.enthusiacurrency.item.ItemBalanceTracker;
+import com.enthusia.enthusiacurrency.leaderboard.LeaderboardExportService;
 import com.enthusia.enthusiacurrency.listener.BaltopGuiListener;
+import com.enthusia.enthusiacurrency.listener.PlayerProfileListener;
+import com.enthusia.enthusiacurrency.plan.PlanIntegrationHook;
 import com.enthusia.enthusiacurrency.placeholder.EnthusiaCurrencyExpansion;
+import com.enthusia.enthusiacurrency.placeholder.LeaderboardPlaceholderCache;
+import com.enthusia.enthusiacurrency.service.CurrencyService;
 import com.enthusia.enthusiacurrency.skin.SkinCache;
 import com.enthusia.enthusiacurrency.skin.SkinListener;
 import com.enthusia.enthusiacurrency.storage.BalanceStorage;
+import com.enthusia.enthusiacurrency.storage.OfflinePaymentNotificationStorage;
+import com.enthusia.enthusiacurrency.storage.PlayerProfileStorage;
 import com.enthusia.enthusiacurrency.util.CurrencyManager;
 import net.milkbowl.vault.economy.Economy;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.command.PluginCommand;
-import org.bukkit.configuration.ConfigurationSection;
-import org.bukkit.configuration.file.FileConfiguration;
-import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.RegisteredServiceProvider;
 import org.bukkit.plugin.ServicePriority;
 import org.bukkit.plugin.java.JavaPlugin;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
+import java.lang.reflect.Method;
+import java.util.Optional;
 import java.util.UUID;
 
 public class EnthusiaCurrencyPlugin extends JavaPlugin {
 
+    private static final double SINGULAR_EPSILON = 0.0001D;
+
     private static EnthusiaCurrencyPlugin instance;
 
+    private final MovementLockRegistry moderationLocks = new MovementLockRegistry();
+    private CurrencyModerationService moderationService;
     private BalanceStorage balanceStorage;
     private CurrencyManager currencyManager;
+    private CurrencyService currencyService;
     private TokenEconomy tokenEconomy;
     private BaltopTracker baltopTracker;
+    private PlayerProfileStorage playerProfileStorage;
+    private OfflinePaymentNotificationStorage offlinePaymentNotificationStorage;
+    private LeaderboardExportService leaderboardExportService;
+    private CurrencyAnalyticsStorage currencyAnalyticsStorage;
+    private Optional<LeaderboardPlaceholderCache> leaderboardPlaceholderCache = Optional.empty();
+    private Optional<EnthusiaCurrencyExpansion> placeholderExpansion = Optional.empty();
 
     private SkinCache skinCache;
+    private ConfigMigrator configMigrator;
+    private DebugMetrics debugMetrics;
+    private ItemBalanceTracker itemBalanceTracker;
+    private BaltopCommand baltopCommand;
+    private FloodgateSupport floodgateSupport = FloodgateSupport.unavailable();
 
     @Override
     public void onEnable() {
         instance = this;
 
-        syncConfigWithDefaults();
+        setupConfiguration();
+        if (!startStorage()) {
+            return;
+        }
+
+        this.currencyService = new CurrencyService(this, balanceStorage, currencyManager);
+        setupModerationService();
+        startRuntimeServices();
+        if (!setupVault()) {
+            return;
+        }
+        registerCommands();
+        setupPlaceholderAPI();
+        registerListeners();
+        this.leaderboardExportService.start();
+        setupPlanIntegration();
+
+        getLogger().info("EnthusiaCurrency enabled.");
+    }
+
+    private void setupConfiguration() {
+        this.configMigrator = new ConfigMigrator(this);
+        this.configMigrator.migrateConfig();
+        this.debugMetrics = new DebugMetrics(this);
+        this.debugMetrics.reload();
 
         this.currencyManager = new CurrencyManager(this);
         this.currencyManager.reload();
+    }
 
+    private boolean startStorage() {
         this.balanceStorage = new BalanceStorage(this);
-        this.balanceStorage.load();
+        try {
+            this.balanceStorage.load();
+        } catch (IllegalStateException ex) {
+            getLogger().severe("Failed to start balance storage: " + ex.getMessage());
+            ex.printStackTrace();
+            Bukkit.getPluginManager().disablePlugin(this);
+            return false;
+        }
 
+        this.playerProfileStorage = new PlayerProfileStorage(this);
+        try {
+            this.playerProfileStorage.load();
+        } catch (IllegalStateException ex) {
+            getLogger().severe("Failed to start player profile storage: " + ex.getMessage());
+            ex.printStackTrace();
+            Bukkit.getPluginManager().disablePlugin(this);
+            return false;
+        }
+
+        this.offlinePaymentNotificationStorage = new OfflinePaymentNotificationStorage(this);
+        try {
+            this.offlinePaymentNotificationStorage.load();
+        } catch (IllegalStateException ex) {
+            getLogger().severe("Failed to start offline payment notification storage: " + ex.getMessage());
+            ex.printStackTrace();
+            Bukkit.getPluginManager().disablePlugin(this);
+            return false;
+        }
+
+        this.currencyAnalyticsStorage = new CurrencyAnalyticsStorage(this);
+        try {
+            this.currencyAnalyticsStorage.load();
+        } catch (IllegalStateException ex) {
+            getLogger().severe("Failed to start currency analytics storage: " + ex.getMessage());
+            ex.printStackTrace();
+            Bukkit.getPluginManager().disablePlugin(this);
+            return false;
+        }
+        return true;
+    }
+
+    private void startRuntimeServices() {
         this.baltopTracker = new BaltopTracker(this);
         this.baltopTracker.initializeSnapshot();
-        this.baltopTracker.startPeriodicRefresh();
+        this.baltopTracker.start();
+
+        this.leaderboardExportService = new LeaderboardExportService(this);
 
         this.skinCache = new SkinCache(this);
         this.skinCache.load();
         Bukkit.getPluginManager().registerEvents(new SkinListener(this.skinCache), this);
 
-        setupVault();
-        registerCommands();
-        setupPlaceholderAPI();
-        registerListeners();
-
-        getLogger().info("EnthusiaCurrency enabled.");
+        this.itemBalanceTracker = new ItemBalanceTracker(this);
+        this.itemBalanceTracker.start();
+        this.baltopTracker.refreshTop3();
+        setupFloodgateCache();
     }
 
     @Override
     public void onDisable() {
+        teardownPlaceholderAPI();
+        teardownModerationService();
+        stopRuntimeServices();
+        closeSkinCache();
+        closeStorage();
+        getLogger().info("EnthusiaCurrency disabled.");
+    }
+
+    private void stopRuntimeServices() {
         if (baltopTracker != null) {
-            baltopTracker.stopPeriodicRefresh();
+            baltopTracker.stop();
+        }
+        if (leaderboardExportService != null) {
+            leaderboardExportService.close();
+        }
+        if (itemBalanceTracker != null) {
+            itemBalanceTracker.stop();
+        }
+        if (debugMetrics != null) {
+            debugMetrics.stop();
+        }
+        if (tokenEconomy != null) {
+            Bukkit.getServicesManager().unregister(Economy.class, tokenEconomy);
+        }
+    }
+
+    private void closeStorage() {
+        if (currencyAnalyticsStorage != null) {
+            currencyAnalyticsStorage.close();
         }
         if (balanceStorage != null) {
             balanceStorage.close();
         }
-        if (skinCache != null) {
-            skinCache.save();
+        if (playerProfileStorage != null) {
+            playerProfileStorage.close();
         }
-        getLogger().info("EnthusiaCurrency disabled.");
+        if (offlinePaymentNotificationStorage != null) {
+            offlinePaymentNotificationStorage.close();
+        }
     }
 
-    private void setupVault() {
+    private void closeSkinCache() {
+        if (skinCache != null) {
+            skinCache.close();
+        }
+    }
+
+    private void setupModerationService() {
+        this.moderationService = new CurrencyModerationService(
+                this,
+                balanceStorage,
+                currencyManager,
+                moderationLocks
+        );
+        Bukkit.getServicesManager().register(
+                CurrencyModerationApi.class,
+                moderationService,
+                this,
+                ServicePriority.Normal
+        );
+        Bukkit.getPluginManager().registerEvents(
+                new CurrencyMovementLockListener(moderationLocks),
+                this
+        );
+        getLogger().info(
+                "Registered EnthusiaCurrency moderation API v" + CurrencyModerationApi.API_VERSION + "."
+        );
+    }
+
+    private void teardownModerationService() {
+        if (moderationService == null) {
+            return;
+        }
+        Bukkit.getServicesManager().unregister(CurrencyModerationApi.class, moderationService);
+        moderationService.close();
+    }
+
+    private boolean setupVault() {
         if (Bukkit.getPluginManager().getPlugin("Vault") == null) {
             getLogger().severe("Vault not found! Disabling plugin.");
             Bukkit.getPluginManager().disablePlugin(this);
-            return;
+            return false;
         }
 
-        this.tokenEconomy = new TokenEconomy(this, balanceStorage, currencyManager);
+        this.tokenEconomy = new TokenEconomy(this, balanceStorage);
         Bukkit.getServicesManager().register(Economy.class, tokenEconomy, this, ServicePriority.Highest);
 
         RegisteredServiceProvider<Economy> rsp = Bukkit.getServicesManager().getRegistration(Economy.class);
@@ -95,12 +253,49 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
         } else {
             getLogger().info("Registered EnthusiaCurrency as Vault economy provider.");
         }
+        return true;
     }
 
     private void setupPlaceholderAPI() {
-        if (Bukkit.getPluginManager().getPlugin("PlaceholderAPI") != null) {
-            new EnthusiaCurrencyExpansion(this).register();
-            getLogger().info("PlaceholderAPI found, registered EnthusiaCurrency placeholders.");
+        teardownPlaceholderAPI();
+
+        if (!getConfig().getBoolean("placeholderapi.enabled", true)) {
+            return;
+        }
+        if (Bukkit.getPluginManager().getPlugin("PlaceholderAPI") == null) {
+            return;
+        }
+
+        try {
+            LeaderboardPlaceholderCache cache = new LeaderboardPlaceholderCache(this);
+            leaderboardPlaceholderCache = Optional.of(cache);
+            cache.start();
+
+            EnthusiaCurrencyExpansion expansion = new EnthusiaCurrencyExpansion(this);
+            if (expansion.register()) {
+                placeholderExpansion = Optional.of(expansion);
+                getLogger().info("PlaceholderAPI found, registered EnthusiaCurrency placeholders.");
+            } else {
+                getLogger().warning("Failed to register PlaceholderAPI expansion.");
+                teardownPlaceholderAPI();
+            }
+        } catch (Exception | LinkageError ex) {
+            getLogger().warning("Failed to initialize PlaceholderAPI support: " + ex.getMessage());
+            teardownPlaceholderAPI();
+        }
+    }
+
+    private void teardownPlaceholderAPI() {
+        placeholderExpansion.ifPresent(this::unregisterPlaceholderExpansion);
+        placeholderExpansion = Optional.empty();
+        leaderboardPlaceholderCache.ifPresent(LeaderboardPlaceholderCache::stop);
+        leaderboardPlaceholderCache = Optional.empty();
+    }
+
+    private void unregisterPlaceholderExpansion(EnthusiaCurrencyExpansion expansion) {
+        try {
+            expansion.unregister();
+        } catch (Exception | LinkageError ignored) {
         }
     }
 
@@ -113,7 +308,7 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
         PluginCommand cur = getCommand("currency");
 
         BalanceCommand balanceCommand = new BalanceCommand(this);
-        BaltopCommand baltopCommand = new BaltopCommand(this);
+        baltopCommand = new BaltopCommand(this);
         DepositCommand depositCommand = new DepositCommand(this);
         WithdrawCommand withdrawCommand = new WithdrawCommand(this);
         PayCommand payCommand = new PayCommand(this);
@@ -140,61 +335,72 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
     }
 
     private void registerListeners() {
-        Bukkit.getPluginManager().registerEvents(new BaltopGuiListener(this), this);
+        Bukkit.getPluginManager().registerEvents(new BaltopGuiListener(this, baltopCommand), this);
+        if (playerProfileStorage != null) {
+            Bukkit.getPluginManager().registerEvents(new PlayerProfileListener(playerProfileStorage, offlinePaymentNotificationStorage), this);
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                playerProfileStorage.recordOnlinePlayer(player);
+            }
+        }
+    }
+
+    private void setupPlanIntegration() {
+        if (!getConfig().getBoolean("integrations.plan.enabled", true)) {
+            return;
+        }
+        if (Bukkit.getPluginManager().getPlugin("Plan") == null) {
+            return;
+        }
+
+        try {
+            new PlanIntegrationHook(this).hookIntoPlan();
+        } catch (NoClassDefFoundError ex) {
+            getLogger().fine("Plan API was not available; skipping Plan integration.");
+        } catch (RuntimeException | LinkageError ex) {
+            getLogger().warning("Failed to register Plan integration: " + ex.getMessage());
+        }
+    }
+
+    private void setupFloodgateCache() {
+        floodgateSupport = FloodgateSupport.unavailable();
+        if (Bukkit.getPluginManager().getPlugin("floodgate") == null) {
+            return;
+        }
+        try {
+            Class<?> apiClass = Class.forName("org.geysermc.floodgate.api.FloodgateApi");
+            Object api = apiClass.getMethod("getInstance").invoke(null);
+            Method isPlayerMethod = apiClass.getMethod("isFloodgatePlayer", UUID.class);
+            floodgateSupport = new FloodgateSupport(api, isPlayerMethod);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
+            getLogger().fine("Floodgate API was not available; Bedrock GUI handling will use Java defaults.");
+        }
     }
 
     public void reloadAndSyncConfig() {
-        syncConfigWithDefaults();
-    }
-
-    private void syncConfigWithDefaults() {
-        saveDefaultConfig();
-        reloadConfig();
-
-        try (InputStream defaultStream = getResource("config.yml")) {
-            if (defaultStream == null) {
-                getLogger().warning("Default config.yml not found in plugin jar; skipping config sync.");
-                return;
-            }
-
-            YamlConfiguration defaults = YamlConfiguration.loadConfiguration(
-                    new InputStreamReader(defaultStream, StandardCharsets.UTF_8));
-            FileConfiguration config = getConfig();
-
-            boolean changed = mergeMissing(config, defaults);
-            if (changed) {
-                saveConfig();
-                reloadConfig();
-                getLogger().info("Added missing config options from defaults.");
-            }
-        } catch (Exception ex) {
-            getLogger().warning("Failed to sync config defaults: " + ex.getMessage());
+        configMigrator.migrateConfig();
+        currencyManager.reload();
+        if (balanceStorage != null) {
+            balanceStorage.reloadSettings();
         }
-    }
-
-    private boolean mergeMissing(ConfigurationSection target, ConfigurationSection defaults) {
-        boolean changed = false;
-
-        for (String key : defaults.getKeys(false)) {
-            if (defaults.isConfigurationSection(key)) {
-                ConfigurationSection defaultChild = defaults.getConfigurationSection(key);
-                ConfigurationSection targetChild = target.getConfigurationSection(key);
-
-                if (targetChild == null) {
-                    targetChild = target.createSection(key);
-                    changed = true;
-                }
-
-                if (defaultChild != null) {
-                    changed |= mergeMissing(targetChild, defaultChild);
-                }
-            } else if (!target.isSet(key)) {
-                target.set(key, defaults.get(key));
-                changed = true;
-            }
+        if (currencyAnalyticsStorage != null) {
+            currencyAnalyticsStorage.reloadSettings();
         }
-
-        return changed;
+        if (baltopTracker != null) {
+            baltopTracker.refreshTop3();
+            baltopTracker.stop();
+            baltopTracker.start();
+        }
+        if (leaderboardExportService != null) {
+            leaderboardExportService.reload();
+        }
+        if (itemBalanceTracker != null) {
+            itemBalanceTracker.reloadSettings();
+        }
+        if (debugMetrics != null) {
+            debugMetrics.reload();
+        }
+        setupFloodgateCache();
+        setupPlaceholderAPI();
     }
 
     public static EnthusiaCurrencyPlugin getInstance() {
@@ -203,6 +409,10 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
 
     public BalanceStorage getBalanceStorage() {
         return balanceStorage;
+    }
+
+    public CurrencyService getCurrencyService() {
+        return currencyService;
     }
 
     public CurrencyManager getCurrencyManager() {
@@ -215,6 +425,34 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
 
     public BaltopTracker getBaltopTracker() {
         return baltopTracker;
+    }
+
+    public PlayerProfileStorage getPlayerProfileStorage() {
+        return playerProfileStorage;
+    }
+
+    public OfflinePaymentNotificationStorage getOfflinePaymentNotificationStorage() {
+        return offlinePaymentNotificationStorage;
+    }
+
+    public LeaderboardExportService getLeaderboardExportService() {
+        return leaderboardExportService;
+    }
+
+    public LeaderboardPlaceholderCache getLeaderboardPlaceholderCache() {
+        return leaderboardPlaceholderCache.orElse(null);
+    }
+
+    public CurrencyAnalyticsStorage getCurrencyAnalyticsStorage() {
+        return currencyAnalyticsStorage;
+    }
+
+    public DebugMetrics getDebugMetrics() {
+        return debugMetrics;
+    }
+
+    public ItemBalanceTracker getItemBalanceTracker() {
+        return itemBalanceTracker;
     }
 
     public boolean isInBaltopTop(UUID uuid, int top) {
@@ -230,19 +468,15 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
     }
 
     public boolean isBedrock(Player player) {
-        if (Bukkit.getPluginManager().getPlugin("floodgate") == null) {
+        if (!floodgateSupport.isAvailable()) {
             return false;
         }
         try {
-            Class<?> apiClass = Class.forName("org.geysermc.floodgate.api.FloodgateApi");
-            Object api = apiClass.getMethod("getInstance").invoke(null);
-            Object result = apiClass
-                    .getMethod("isFloodgatePlayer", java.util.UUID.class)
-                    .invoke(api, player.getUniqueId());
-            if (result instanceof Boolean b) {
-                return b;
+            Object result = floodgateSupport.isPlayerMethod().invoke(floodgateSupport.api(), player.getUniqueId());
+            if (result instanceof Boolean) {
+                return (Boolean) result;
             }
-        } catch (Throwable ignored) {
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
         }
         return false;
     }
@@ -269,8 +503,12 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
         return getConfig().getString("economy.currency-name-plural", "Dollars");
     }
 
+    public String getCurrencyName(long amount) {
+        return amount == 1L ? getCurrencySingular() : getCurrencyPlural();
+    }
+
     public String getCurrencyName(double amount) {
-        if (Math.abs(amount - 1.0) < 0.0001) {
+        if (Math.abs(amount - 1.0D) < SINGULAR_EPSILON) {
             return getCurrencySingular();
         }
         return getCurrencyPlural();
@@ -278,5 +516,16 @@ public class EnthusiaCurrencyPlugin extends JavaPlugin {
 
     public String getCurrencySymbol() {
         return getConfig().getString("economy.currency-symbol", "$");
+    }
+
+    private record FloodgateSupport(Object api, Method isPlayerMethod) {
+
+        private static FloodgateSupport unavailable() {
+            return new FloodgateSupport(null, null);
+        }
+
+        private boolean isAvailable() {
+            return api != null && isPlayerMethod != null;
+        }
     }
 }

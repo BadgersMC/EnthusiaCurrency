@@ -15,17 +15,18 @@ public class EnthusiaCurrencyCommand implements CommandExecutor {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-
         if (!sender.hasPermission("currency.admin")) {
             plugin.sendMsg(sender, "no-permission");
             return true;
         }
 
-        plugin.reloadAndSyncConfig();
-        plugin.getCurrencyManager().reload();
-        plugin.getBalanceStorage().save();
-        plugin.getBaltopTracker().initializeSnapshot();
+        if (args.length != 1 || !args[0].equalsIgnoreCase("reload")) {
+            sender.sendMessage(plugin.getPrefix() + "Usage: /currency reload");
+            return true;
+        }
 
+        plugin.getBalanceStorage().save();
+        plugin.reloadAndSyncConfig();
         plugin.sendMsg(sender, "reloaded");
         return true;
     }

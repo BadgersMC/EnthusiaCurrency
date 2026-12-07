@@ -3,68 +3,87 @@ package com.enthusia.enthusiacurrency.baltop;
 import com.enthusia.enthusiacurrency.EnthusiaCurrencyPlugin;
 import com.enthusia.enthusiacurrency.command.BaltopCommand;
 import com.enthusia.enthusiacurrency.event.BaltopTopEnterEvent;
+import com.enthusia.enthusiacurrency.storage.PlayerProfile;
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
+@SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
 public class BaltopTracker {
 
+    private static final int REFRESH_BATCH_SIZE = 10;
+
     private final EnthusiaCurrencyPlugin plugin;
+
     private Set<UUID> lastTop3 = new LinkedHashSet<>();
-    private volatile List<Map.Entry<UUID, Double>> cachedEntries = List.of();
+    private volatile List<Map.Entry<UUID, Long>> cachedEntries = List.of();
+    private volatile boolean dirty = true;
     private int refreshTaskId = -1;
+    private int batchRefreshTaskId = -1;
+    private boolean refreshInProgress;
+    private List<Player> pendingPlayers = List.of();
+    private Map<UUID, Long> pendingTotals = Map.of();
+    private long refreshStartedAtMillis;
+    private int playersProcessed;
+    private int pendingPlayerIndex;
 
     public BaltopTracker(EnthusiaCurrencyPlugin plugin) {
         this.plugin = plugin;
     }
 
     public void initializeSnapshot() {
-        List<Map.Entry<UUID, Double>> entries = BaltopCommand.buildEntries(plugin);
-        cachedEntries = entries;
-        this.lastTop3 = extractTopSet(entries, 3);
+        refreshNow();
     }
 
-    /**
-     * Start periodic leaderboard refresh (every 60s).
-     * Replaces per-transaction rebuilds for performance.
-     */
-    public void startPeriodicRefresh() {
-        long intervalTicks = 60 * 20L; // 60 seconds
+    public void start() {
+        long intervalSeconds = Math.max(5L, plugin.getConfig().getLong("baltop.refresh-interval-seconds", 15L));
+        long intervalTicks = intervalSeconds * 20L;
         refreshTaskId = Bukkit.getScheduler().runTaskTimer(plugin, () -> {
-            List<Map.Entry<UUID, Double>> entries = BaltopCommand.buildEntries(plugin);
-            cachedEntries = entries;
-            checkTop3Changes(entries);
+            if (dirty && !refreshInProgress) {
+                startRefresh();
+            }
         }, intervalTicks, intervalTicks).getTaskId();
     }
 
-    public void stopPeriodicRefresh() {
+    public void stop() {
         if (refreshTaskId != -1) {
             Bukkit.getScheduler().cancelTask(refreshTaskId);
             refreshTaskId = -1;
         }
+        if (batchRefreshTaskId != -1) {
+            Bukkit.getScheduler().cancelTask(batchRefreshTaskId);
+            batchRefreshTaskId = -1;
+        }
+        refreshInProgress = false;
     }
 
-    public List<Map.Entry<UUID, Double>> getCachedEntries() {
+    public void refreshTop3() {
+        dirty = true;
+    }
+
+    public List<Map.Entry<UUID, Long>> getEntriesForDisplay() {
+        if (dirty && Bukkit.isPrimaryThread() && !refreshInProgress) {
+            startRefresh();
+        }
         return cachedEntries;
     }
 
-    /**
-     * No-op — kept for API compatibility. Refresh now happens on a timer.
-     */
-    public void refreshTop3() {
-        // Intentional no-op. Leaderboard refreshes every 60s via startPeriodicRefresh().
-    }
-
     public boolean isInTop(UUID uuid, int top) {
-        if (top <= 0) return false;
-        List<Map.Entry<UUID, Double>> entries = cachedEntries;
+        if (top <= 0) {
+            return false;
+        }
+
+        List<Map.Entry<UUID, Long>> entries = getEntriesForDisplay();
         int limit = Math.min(top, entries.size());
-        for (int i = 0; i < limit; i++) {
-            if (entries.get(i).getKey().equals(uuid)) {
+        for (int index = 0; index < limit; index++) {
+            if (entries.get(index).getKey().equals(uuid)) {
                 return true;
             }
         }
@@ -72,40 +91,111 @@ public class BaltopTracker {
     }
 
     public int getRank(UUID uuid) {
-        List<Map.Entry<UUID, Double>> entries = cachedEntries;
-        for (int i = 0; i < entries.size(); i++) {
-            if (entries.get(i).getKey().equals(uuid)) {
-                return i + 1;
+        List<Map.Entry<UUID, Long>> entries = getEntriesForDisplay();
+        for (int index = 0; index < entries.size(); index++) {
+            if (entries.get(index).getKey().equals(uuid)) {
+                return index + 1;
             }
         }
         return -1;
     }
 
-    private void checkTop3Changes(List<Map.Entry<UUID, Double>> entries) {
-        Set<UUID> currentTop3 = extractTopSet(entries, 3);
+    private void refreshNow() {
+        List<Map.Entry<UUID, Long>> entries = BaltopCommand.buildEntries(plugin);
+        cachedEntries = entries;
+        dirty = false;
+        checkTop3Changes(entries);
+    }
 
+    private void startRefresh() {
+        refreshInProgress = true;
+        refreshStartedAtMillis = System.currentTimeMillis();
+        playersProcessed = 0;
+        pendingPlayers = new ArrayList<>(Bukkit.getOnlinePlayers());
+        pendingTotals = new HashMap<>(plugin.getCurrencyService().getBankSnapshot());
+        pendingPlayerIndex = 0;
+
+        if (pendingPlayers.isEmpty()) {
+            completeRefresh();
+            return;
+        }
+
+        batchRefreshTaskId = Bukkit.getScheduler().runTaskTimer(plugin, this::processRefreshBatch, 1L, 1L).getTaskId();
+    }
+
+    private void processRefreshBatch() {
+        int processed = 0;
+        while (pendingPlayerIndex < pendingPlayers.size() && processed < REFRESH_BATCH_SIZE) {
+            Player player = pendingPlayers.get(pendingPlayerIndex++);
+            pendingTotals.put(player.getUniqueId(), plugin.getCurrencyService().getCachedBalanceView(player).total());
+            processed++;
+            playersProcessed++;
+        }
+
+        if (pendingPlayerIndex >= pendingPlayers.size()) {
+            if (batchRefreshTaskId != -1) {
+                Bukkit.getScheduler().cancelTask(batchRefreshTaskId);
+                batchRefreshTaskId = -1;
+            }
+            completeRefresh();
+        }
+    }
+
+    private void completeRefresh() {
+        List<Map.Entry<UUID, Long>> entries = new ArrayList<>(pendingTotals.entrySet());
+        Map<UUID, PlayerProfile> profiles = plugin.getPlayerProfileStorage().getAllProfilesSnapshot();
+        entries.sort((left, right) -> {
+            int amountCompare = Long.compare(right.getValue(), left.getValue());
+            if (amountCompare != 0) {
+                return amountCompare;
+            }
+
+            String leftName = profileName(profiles, left.getKey());
+            String rightName = profileName(profiles, right.getKey());
+            return (leftName == null ? "" : leftName).compareToIgnoreCase(rightName == null ? "" : rightName);
+        });
+
+        cachedEntries = entries;
+        dirty = false;
+        refreshInProgress = false;
+        pendingPlayers = List.of();
+        pendingTotals = Map.of();
+        pendingPlayerIndex = 0;
+        checkTop3Changes(entries);
+        plugin.getDebugMetrics().baltopRefresh(System.currentTimeMillis() - refreshStartedAtMillis, playersProcessed);
+    }
+
+    private String profileName(Map<UUID, PlayerProfile> profiles, UUID uuid) {
+        PlayerProfile profile = profiles.get(uuid);
+        if (profile != null && profile.username() != null) {
+            return profile.username();
+        }
+        return "";
+    }
+
+    private void checkTop3Changes(List<Map.Entry<UUID, Long>> entries) {
+        Set<UUID> currentTop3 = extractTopSet(entries, 3);
         if (lastTop3.isEmpty()) {
             lastTop3 = currentTop3;
             return;
         }
 
-        for (int i = 0; i < entries.size() && i < 3; i++) {
-            UUID uuid = entries.get(i).getKey();
+        for (int index = 0; index < entries.size() && index < 3; index++) {
+            UUID uuid = entries.get(index).getKey();
             if (!lastTop3.contains(uuid)) {
-                double balance = entries.get(i).getValue();
-                Bukkit.getPluginManager().callEvent(new BaltopTopEnterEvent(uuid, i + 1, balance));
+                Bukkit.getPluginManager().callEvent(new BaltopTopEnterEvent(uuid, index + 1, entries.get(index).getValue()));
             }
         }
 
         lastTop3 = currentTop3;
     }
 
-    private static Set<UUID> extractTopSet(List<Map.Entry<UUID, Double>> entries, int top) {
-        Set<UUID> result = new LinkedHashSet<>();
+    private Set<UUID> extractTopSet(List<Map.Entry<UUID, Long>> entries, int top) {
+        Set<UUID> topSet = new LinkedHashSet<>();
         int limit = Math.min(top, entries.size());
-        for (int i = 0; i < limit; i++) {
-            result.add(entries.get(i).getKey());
+        for (int index = 0; index < limit; index++) {
+            topSet.add(entries.get(index).getKey());
         }
-        return result;
+        return topSet;
     }
 }

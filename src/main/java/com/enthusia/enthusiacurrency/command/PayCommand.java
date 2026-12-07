@@ -1,23 +1,31 @@
 package com.enthusia.enthusiacurrency.command;
 
 import com.enthusia.enthusiacurrency.EnthusiaCurrencyPlugin;
-import com.enthusia.enthusiacurrency.storage.BalanceStorage;
-import com.enthusia.enthusiacurrency.util.CurrencyManager;
-import com.enthusia.enthusiacurrency.util.CurrencyUtils;
-import com.enthusia.enthusiacurrency.util.CurrencyUtils.CurrencyBreakdown;
-import com.enthusia.enthusiacurrency.event.CurrencyBalanceZeroEvent;
-import com.enthusia.enthusiacurrency.event.CurrencyPayEvent;
-import com.enthusia.enthusiacurrency.event.CurrencyPaySelfAttemptEvent;
+import com.enthusia.enthusiacurrency.service.CurrencyAmountParser;
+import com.enthusia.enthusiacurrency.service.CurrencyService;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
-import org.bukkit.command.*;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandExecutor;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.OptionalLong;
 
 public class PayCommand implements CommandExecutor, TabCompleter {
+
+    private static final int PAY_ARGUMENTS = 2;
+    private static final int TARGET_ARGUMENT = 0;
+    private static final int AMOUNT_ARGUMENT = 1;
+    private static final int TAB_TARGET_ARGUMENTS = 1;
+    private static final String SELF_REASON = "self";
+    private static final String OVERFLOW_REASON = "overflow";
+    private static final String UNKNOWN_PLAYER = "Unknown";
 
     private final EnthusiaCurrencyPlugin plugin;
 
@@ -27,172 +35,96 @@ public class PayCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
-
         if (!(sender instanceof Player player)) {
             plugin.sendMsg(sender, "player-only");
             return true;
         }
 
-        if (args.length != 2) {
+        if (args.length != PAY_ARGUMENTS) {
             plugin.sendMsg(player, "invalid-amount");
             return true;
         }
 
-        String targetName = args[0];
-        OfflinePlayer target = Bukkit.getOfflinePlayer(targetName);
-
-        if ((target.getName() == null || !target.hasPlayedBefore()) && !target.isOnline()) {
+        OfflinePlayer target = Bukkit.getOfflinePlayer(args[TARGET_ARGUMENT]);
+        if (unknownTarget(target)) {
             plugin.sendMsg(player, "player-not-found");
             return true;
         }
 
-        if (target.getUniqueId().equals(player.getUniqueId())) {
-            Bukkit.getPluginManager().callEvent(new CurrencyPaySelfAttemptEvent(player.getUniqueId()));
-            plugin.sendMsg(player, "self-pay");
+        OptionalLong parsedAmount = parseAmount(args[AMOUNT_ARGUMENT]);
+        if (parsedAmount.isEmpty()) {
+            plugin.sendMsg(player, "invalid-amount");
             return true;
         }
 
+        CurrencyService.PayResult result = plugin.getCurrencyService().pay(player, target, parsedAmount.getAsLong());
+        if (!result.success()) {
+            sendFailure(player, result);
+            return true;
+        }
+
+        sendSuccess(player, target, result);
+        return true;
+    }
+
+    private boolean unknownTarget(OfflinePlayer target) {
+        return (target.getName() == null || !target.hasPlayedBefore()) && !target.isOnline();
+    }
+
+    private OptionalLong parseAmount(String rawAmount) {
         boolean allowDecimals = plugin.getConfig().getBoolean("economy.allow-decimals", false);
+        return CurrencyAmountParser.parseUserAmount(rawAmount, allowDecimals);
+    }
 
-        double amountDouble;
-        try {
-            amountDouble = Double.parseDouble(args[1]);
-        } catch (NumberFormatException e) {
+    private void sendFailure(Player player, CurrencyService.PayResult result) {
+        if (SELF_REASON.equals(result.failureReason())) {
+            plugin.sendMsg(player, "self-pay");
+            return;
+        }
+        if (OVERFLOW_REASON.equals(result.failureReason())) {
             plugin.sendMsg(player, "invalid-amount");
-            return true;
+            return;
         }
 
-        if (amountDouble <= 0) {
-            plugin.sendMsg(player, "invalid-amount");
-            return true;
-        }
-
-        if (!allowDecimals && amountDouble != Math.floor(amountDouble)) {
-            plugin.sendMsg(player, "invalid-amount");
-            return true;
-        }
-
-        int amount = (int) Math.floor(amountDouble);
-
-        BalanceStorage storage = plugin.getBalanceStorage();
-        CurrencyManager manager = plugin.getCurrencyManager();
-
-        long bankBalance = storage.getBalance(player.getUniqueId());
-        CurrencyBreakdown breakdown = CurrencyUtils.getCurrencyBreakdown(manager, player);
-        int itemValue = breakdown.totalValue();
-        long total = bankBalance + itemValue;
-
-        if (amount > total) {
-            String msg = plugin.msgNoPrefix("not-enough-funds")
-                    .replace("%have%", String.valueOf(total))
-                    .replace("%symbol%", plugin.getCurrencySymbol())
-                    .replace("%currency%", plugin.getCurrencyName(total));
-            player.sendMessage(plugin.getPrefix() + msg);
-            return true;
-        }
-
-        int remaining = amount;
-        int totalDeducted = 0;
-
-        while (remaining > 0) {
-            long currentBank = storage.getBalance(player.getUniqueId());
-            if (currentBank > 0) {
-                int use = (int) Math.min(currentBank, remaining);
-                if (use > 0 && storage.withdraw(player.getUniqueId(), (long) use)) {
-                    remaining -= use;
-                    totalDeducted += use;
-                    if (remaining <= 0) break;
-                }
-            }
-
-            CurrencyBreakdown cb = CurrencyUtils.getCurrencyBreakdown(manager, player);
-
-            if (cb.items() > 0 && remaining > 0) {
-                int useItems = Math.min(cb.items(), remaining);
-                CurrencyUtils.removeAllFromPlayer(manager, player, useItems, 0);
-                remaining -= useItems;
-                totalDeducted += useItems;
-                continue;
-            }
-
-            if (cb.blocks() > 0 && remaining > 0) {
-                CurrencyUtils.removeAllFromPlayer(manager, player, 0, 1);
-                int blockValue = manager.getBlockValue();
-                if (blockValue > 0) {
-                    storage.deposit(player.getUniqueId(), (long) blockValue);
-                    totalDeducted -= blockValue;
-                }
-                continue;
-            }
-
-            break;
-        }
-
-        if (remaining > 0) {
-            // Rollback: refund everything taken from sender
-            if (totalDeducted > 0) {
-                storage.deposit(player.getUniqueId(), (long) totalDeducted);
-            }
-            plugin.getLogger().warning("PayCommand: partial deduction rollback for " + player.getName());
-            long currentBal = storage.getBalance(player.getUniqueId());
-            String msg = plugin.msgNoPrefix("not-enough-funds")
-                    .replace("%have%", String.valueOf(currentBal))
-                    .replace("%symbol%", plugin.getCurrencySymbol())
-                    .replace("%currency%", plugin.getCurrencyName(currentBal));
-            player.sendMessage(plugin.getPrefix() + msg);
-            return true;
-        }
-
-        storage.deposit(target.getUniqueId(), (long) amount);
-        storage.saveSingle(player.getUniqueId());
-        storage.saveSingle(target.getUniqueId());
-
-        Bukkit.getPluginManager().callEvent(new CurrencyPayEvent(
-                player.getUniqueId(), target.getUniqueId(), amount));
-        long senderBalance = storage.getBalance(player.getUniqueId());
-        if (senderBalance <= 0) {
-            Bukkit.getPluginManager().callEvent(new CurrencyBalanceZeroEvent(player.getUniqueId()));
-        }
-
-        String senderMsg = plugin.msgNoPrefix("pay-success-sender")
-                .replace("%target%", target.getName() == null ? "Unknown" : target.getName())
-                .replace("%amount%", String.valueOf(amount))
+        CurrencyService.BalanceView senderView = plugin.getCurrencyService().getBalanceView(player);
+        String message = plugin.msgNoPrefix("not-enough-funds")
+                .replace("%have%", String.valueOf(senderView.total()))
                 .replace("%symbol%", plugin.getCurrencySymbol())
-                .replace("%currency%", plugin.getCurrencyName(amount));
-        player.sendMessage(plugin.getPrefix() + senderMsg);
+                .replace("%currency%", plugin.getCurrencyName(senderView.total()));
+        player.sendMessage(plugin.getPrefix() + message);
+    }
+
+    private void sendSuccess(Player player, OfflinePlayer target, CurrencyService.PayResult result) {
+        String senderMessage = plugin.msgNoPrefix("pay-success-sender")
+                .replace("%target%", target.getName() == null ? UNKNOWN_PLAYER : target.getName())
+                .replace("%amount%", String.valueOf(result.amount()))
+                .replace("%symbol%", plugin.getCurrencySymbol())
+                .replace("%currency%", plugin.getCurrencyName(result.amount()));
+        player.sendMessage(plugin.getPrefix() + senderMessage);
 
         if (target.isOnline() && target.getPlayer() != null) {
-            String targetMsg = plugin.msgNoPrefix("pay-success-target")
+            String targetMessage = plugin.msgNoPrefix("pay-success-target")
                     .replace("%sender%", player.getName())
-                    .replace("%amount%", String.valueOf(amount))
+                    .replace("%amount%", String.valueOf(result.amount()))
                     .replace("%symbol%", plugin.getCurrencySymbol())
-                    .replace("%currency%", plugin.getCurrencyName(amount));
-            target.getPlayer().sendMessage(plugin.getPrefix() + targetMsg);
+                    .replace("%currency%", plugin.getCurrencyName(result.amount()));
+            target.getPlayer().sendMessage(plugin.getPrefix() + targetMessage);
         }
-
-        plugin.getBaltopTracker().refreshTop3();
-
-        return true;
     }
 
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (!(sender instanceof Player)) {
+        if (!(sender instanceof Player) || args.length != TAB_TARGET_ARGUMENTS) {
             return Collections.emptyList();
         }
 
-        if (args.length == 1) {
-            String prefix = args[0].toLowerCase();
-            List<String> matches = new ArrayList<>();
-            for (Player online : Bukkit.getOnlinePlayers()) {
-                String name = online.getName();
-                if (name.toLowerCase().startsWith(prefix)) {
-                    matches.add(name);
-                }
+        String prefix = args[0].toLowerCase(Locale.ROOT);
+        List<String> matches = new ArrayList<>();
+        for (Player online : Bukkit.getOnlinePlayers()) {
+            if (online.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) {
+                matches.add(online.getName());
             }
-            return matches;
         }
-
-        return Collections.emptyList();
+        return matches;
     }
 }

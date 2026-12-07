@@ -1,9 +1,9 @@
 package com.enthusia.enthusiacurrency.economy;
 
 import com.enthusia.enthusiacurrency.EnthusiaCurrencyPlugin;
+import com.enthusia.enthusiacurrency.service.CurrencyAmountParser;
+import com.enthusia.enthusiacurrency.service.CurrencyService;
 import com.enthusia.enthusiacurrency.storage.BalanceStorage;
-import com.enthusia.enthusiacurrency.util.CurrencyManager;
-import com.enthusia.enthusiacurrency.util.CurrencyUtils;
 import net.milkbowl.vault.economy.Economy;
 import net.milkbowl.vault.economy.EconomyResponse;
 import org.bukkit.Bukkit;
@@ -11,25 +11,21 @@ import org.bukkit.OfflinePlayer;
 import org.bukkit.entity.Player;
 
 import java.util.List;
+import java.util.OptionalLong;
+import java.util.concurrent.Callable;
 
 public class TokenEconomy implements Economy {
 
+    private static final String INVALID_AMOUNT = "Invalid amount.";
+    private static final String NOT_ENOUGH_FUNDS = "Not enough funds.";
+    private static final String INSUFFICIENT_REASON = "insufficient";
+
     private final EnthusiaCurrencyPlugin plugin;
     private final BalanceStorage storage;
-    private final CurrencyManager currencyManager;
 
-    public TokenEconomy(EnthusiaCurrencyPlugin plugin, BalanceStorage storage, CurrencyManager currencyManager) {
+    public TokenEconomy(EnthusiaCurrencyPlugin plugin, BalanceStorage storage) {
         this.plugin = plugin;
         this.storage = storage;
-        this.currencyManager = currencyManager;
-    }
-
-    /**
-     * Convert Vault double to internal long. Rejects NaN, Infinity, and negative values.
-     */
-    private static long toLong(double amount) {
-        if (Double.isNaN(amount) || Double.isInfinite(amount) || amount < 0) return -1;
-        return (long) Math.floor(amount);
     }
 
     @Override
@@ -54,7 +50,8 @@ public class TokenEconomy implements Economy {
 
     @Override
     public String format(double amount) {
-        return plugin.getCurrencySymbol() + String.format("%.0f", amount);
+        long normalized = normalizeAmount(amount).orElse(0L);
+        return plugin.getCurrencySymbol() + normalized;
     }
 
     @Override
@@ -66,7 +63,6 @@ public class TokenEconomy implements Economy {
     public String currencyNameSingular() {
         return plugin.getCurrencySingular();
     }
-
 
     @Override
     public boolean hasAccount(OfflinePlayer player) {
@@ -90,15 +86,10 @@ public class TokenEconomy implements Economy {
 
     @Override
     public double getBalance(OfflinePlayer offlinePlayer) {
-        Player player = offlinePlayer.getPlayer();
-        long bank = storage.getBalance(offlinePlayer.getUniqueId());
-
-        if (player != null && player.isOnline()) {
-            int items = CurrencyUtils.countCurrencyInPlayer(currencyManager, player);
-            return (double) (bank + items);
-        }
-
-        return (double) bank;
+        return runSyncIfNeeded(() -> {
+            CurrencyService.BalanceView balanceView = plugin.getCurrencyService().getCachedBalanceView(offlinePlayer);
+            return (double) balanceView.total();
+        });
     }
 
     @Override
@@ -118,12 +109,12 @@ public class TokenEconomy implements Economy {
 
     @Override
     public boolean has(OfflinePlayer player, double amount) {
-        return getBalance(player) >= amount;
+        return getExactBalance(player) >= amount;
     }
 
     @Override
     public boolean has(String playerName, double amount) {
-        return getBalance(playerName) >= amount;
+        return getExactBalance(Bukkit.getOfflinePlayer(playerName)) >= amount;
     }
 
     @Override
@@ -138,60 +129,21 @@ public class TokenEconomy implements Economy {
 
     @Override
     public EconomyResponse withdrawPlayer(OfflinePlayer offlinePlayer, double amount) {
-        long amt = toLong(amount);
-        if (amt < 0) {
-            return new EconomyResponse(0, getBalance(offlinePlayer),
-                    EconomyResponse.ResponseType.FAILURE, "Invalid amount.");
-        }
-        if (amt == 0) {
-            return new EconomyResponse(0, getBalance(offlinePlayer),
-                    EconomyResponse.ResponseType.SUCCESS, null);
+        OptionalLong normalized = normalizeAmount(amount);
+        if (normalized.isEmpty()) {
+            return new EconomyResponse(0, getBalance(offlinePlayer), EconomyResponse.ResponseType.FAILURE, INVALID_AMOUNT);
         }
 
-        Player player = offlinePlayer.getPlayer();
-
-        if (player != null && player.isOnline()) {
-            long bank = storage.getBalance(offlinePlayer.getUniqueId());
-            int items = CurrencyUtils.countCurrencyInPlayer(currencyManager, player);
-            long total = bank + items;
-
-            if (total < amt) {
-                return new EconomyResponse(0, (double) total, EconomyResponse.ResponseType.FAILURE, "Not enough funds.");
+        return runSyncIfNeeded(() -> {
+            CurrencyService.VaultWithdrawResult result = plugin.getCurrencyService().withdrawTotal(offlinePlayer, normalized.getAsLong());
+            if (!result.success()) {
+                String message = INSUFFICIENT_REASON.equals(result.failureReason()) ? NOT_ENOUGH_FUNDS : INVALID_AMOUNT;
+                return new EconomyResponse(0, result.newBalance(), EconomyResponse.ResponseType.FAILURE, message);
             }
 
-            if (bank >= amt) {
-                storage.withdraw(offlinePlayer.getUniqueId(), amt);
-            } else {
-                // Need items too — remove items FIRST, then zero bank (C2 fix)
-                long fromItems = amt - bank;
-                int toRemove = (int) fromItems;
-                int removed = CurrencyUtils.removeCurrencyFromPlayer(currencyManager, player, toRemove);
-                if (removed < toRemove) {
-                    // Item removal failed — bank untouched, no rollback needed
-                    return new EconomyResponse(0, getBalance(offlinePlayer),
-                            EconomyResponse.ResponseType.FAILURE, "Could not remove enough tokens from items.");
-                }
-                // Items removed successfully — now zero bank
-                storage.setBalance(offlinePlayer.getUniqueId(), 0L);
-                // Refund overshoot
-                if (removed > toRemove) {
-                    storage.deposit(offlinePlayer.getUniqueId(), (long) (removed - toRemove));
-                }
-            }
-
-            plugin.getBaltopTracker().refreshTop3();
-            return new EconomyResponse(amount, getBalance(offlinePlayer),
-                    EconomyResponse.ResponseType.SUCCESS, null);
-        } else {
-            boolean success = storage.withdraw(offlinePlayer.getUniqueId(), amt);
-            if (!success) {
-                return new EconomyResponse(0, getBalance(offlinePlayer),
-                        EconomyResponse.ResponseType.FAILURE, "Not enough bank funds (offline).");
-            }
-            plugin.getBaltopTracker().refreshTop3();
-            return new EconomyResponse(amount, getBalance(offlinePlayer),
-                    EconomyResponse.ResponseType.SUCCESS, null);
-        }
+            plugin.getCurrencyService().markLeaderboardDirty();
+            return new EconomyResponse(amount, result.newBalance(), EconomyResponse.ResponseType.SUCCESS, null);
+        });
     }
 
     @Override
@@ -211,15 +163,18 @@ public class TokenEconomy implements Economy {
 
     @Override
     public EconomyResponse depositPlayer(OfflinePlayer offlinePlayer, double amount) {
-        long amt = toLong(amount);
-        if (amt <= 0) {
-            return new EconomyResponse(0, getBalance(offlinePlayer),
-                    EconomyResponse.ResponseType.FAILURE, "Invalid amount.");
+        OptionalLong normalized = normalizeAmount(amount);
+        if (normalized.isEmpty()) {
+            return new EconomyResponse(0, getBalance(offlinePlayer), EconomyResponse.ResponseType.FAILURE, INVALID_AMOUNT);
         }
-        storage.deposit(offlinePlayer.getUniqueId(), amt);
-        plugin.getBaltopTracker().refreshTop3();
-        return new EconomyResponse(amount, getBalance(offlinePlayer),
-                EconomyResponse.ResponseType.SUCCESS, null);
+
+        try {
+            plugin.getPlayerProfileStorage().recordKnownPlayer(offlinePlayer);
+            long newBalance = plugin.getCurrencyService().depositBank(offlinePlayer.getUniqueId(), normalized.getAsLong());
+            return new EconomyResponse(amount, newBalance, EconomyResponse.ResponseType.SUCCESS, null);
+        } catch (IllegalArgumentException ex) {
+            return new EconomyResponse(0, getBalance(offlinePlayer), EconomyResponse.ResponseType.FAILURE, INVALID_AMOUNT);
+        }
     }
 
     @Override
@@ -239,57 +194,57 @@ public class TokenEconomy implements Economy {
 
     @Override
     public EconomyResponse createBank(String name, String player) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse createBank(String name, OfflinePlayer player) {
-        return createBank(name, player.getName());
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse deleteBank(String name) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse bankBalance(String name) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse bankHas(String name, double amount) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse bankWithdraw(String name, double amount) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse bankDeposit(String name, double amount) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse isBankOwner(String name, String playerName) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse isBankOwner(String name, OfflinePlayer player) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse isBankMember(String name, String playerName) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
     public EconomyResponse isBankMember(String name, OfflinePlayer player) {
-        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+        return notImplemented();
     }
 
     @Override
@@ -299,13 +254,13 @@ public class TokenEconomy implements Economy {
 
     @Override
     public boolean createPlayerAccount(String playerName) {
-        OfflinePlayer player = Bukkit.getOfflinePlayer(playerName);
-        return createPlayerAccount(player);
+        return createPlayerAccount(Bukkit.getOfflinePlayer(playerName));
     }
 
     @Override
     public boolean createPlayerAccount(OfflinePlayer player) {
-        storage.getBalance(player.getUniqueId());
+        plugin.getPlayerProfileStorage().recordKnownPlayer(player);
+        storage.ensureAccount(player.getUniqueId());
         return true;
     }
 
@@ -317,5 +272,41 @@ public class TokenEconomy implements Economy {
     @Override
     public boolean createPlayerAccount(OfflinePlayer player, String worldName) {
         return createPlayerAccount(player);
+    }
+
+    private OptionalLong normalizeAmount(double amount) {
+        return CurrencyAmountParser.parseUserAmount(Double.toString(amount), true);
+    }
+
+    private EconomyResponse notImplemented() {
+        return new EconomyResponse(0, 0, EconomyResponse.ResponseType.NOT_IMPLEMENTED, "Bank support disabled.");
+    }
+
+    private double getExactBalance(OfflinePlayer player) {
+        return runSyncIfNeeded(() -> (double) plugin.getCurrencyService().getBalanceView(player).total());
+    }
+
+    private <T> T runSyncIfNeeded(Callable<T> callable) {
+        if (Bukkit.isPrimaryThread()) {
+            try {
+                return callable.call();
+            } catch (Exception ex) {
+                throw new EconomyOperationException(ex);
+            }
+        }
+
+        try {
+            return Bukkit.getScheduler().callSyncMethod(plugin, callable).get();
+        } catch (Exception ex) {
+            throw new EconomyOperationException(ex);
+        }
+    }
+
+    private static final class EconomyOperationException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        private EconomyOperationException(Throwable cause) {
+            super(cause);
+        }
     }
 }

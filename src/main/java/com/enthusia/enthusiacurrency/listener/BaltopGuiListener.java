@@ -18,12 +18,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+@SuppressWarnings({"PMD.NPathComplexity", "PMD.AvoidLiteralsInIfCondition"})
 public class BaltopGuiListener implements Listener {
 
     private final EnthusiaCurrencyPlugin plugin;
+    private final BaltopCommand baltopCommand;
 
-    public BaltopGuiListener(EnthusiaCurrencyPlugin plugin) {
+    public BaltopGuiListener(EnthusiaCurrencyPlugin plugin, BaltopCommand baltopCommand) {
         this.plugin = plugin;
+        this.baltopCommand = baltopCommand;
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
@@ -63,7 +66,7 @@ public class BaltopGuiListener implements Listener {
         int newPage = currentPage + delta;
         if (newPage < 1) newPage = 1;
 
-        List<Map.Entry<UUID, Double>> entries = BaltopCommand.buildEntries(plugin);
+        List<Map.Entry<UUID, Long>> entries = plugin.getBaltopTracker().getEntriesForDisplay();
         if (entries.isEmpty()) {
             player.closeInventory();
             return;
@@ -74,8 +77,7 @@ public class BaltopGuiListener implements Listener {
         if (pageCount <= 0) pageCount = 1;
         if (newPage > pageCount) newPage = pageCount;
 
-        BaltopCommand cmd = new BaltopCommand(plugin);
-        cmd.openGui(player, entries, newPage);
+        baltopCommand.openGui(player, entries, newPage);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
